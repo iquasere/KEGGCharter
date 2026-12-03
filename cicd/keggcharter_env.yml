@@ -14,4 +14,3 @@ dependencies:
     - mscorefonts
     - requests
     - lxml
-prefix: /opt/conda
