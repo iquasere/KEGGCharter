@@ -404,17 +404,47 @@ def make_cog2ko(output: str, threads: int = 15) -> pd.DataFrame:
 
 
 def cog2ko(input_ids: list, in_col: str, out_col: str, cog2ko_file: str, threads: int = 15) -> pd.DataFrame:
+
     print(f'Converting {len(input_ids)} COGs to KOs through the COG2KO database.')
-    result = pd.DataFrame(input_ids, columns=[in_col])
-    if len(input_ids) == 0:
+
+    # This is a lookup table: each requested ID needs only one row.
+    # ids_xref() preserves the original expression observations.
+    result = pd.DataFrame({in_col: list(dict.fromkeys(input_ids))})
+
+    # Return both expected columns even when there are no IDs.
+    if result.empty:
+        result[out_col] = pd.Series(dtype='str')
         return result
+
     if os.path.isfile(cog2ko_file):
         cog2ko_df = pd.read_csv(cog2ko_file, sep='\t')
     else:
         cog2ko_df = make_cog2ko(cog2ko_file, threads=threads)
-    result = pd.merge(result, cog2ko_df, left_on=in_col, right_on='COG', how='left')
-    del result['COG']
-    result.rename(columns={'KO': out_col}, inplace=True)
+
+    # Ignore missing or blank mapping keys.
+    cog2ko_df = cog2ko_df.dropna(subset=['COG']).copy()
+    cog2ko_df['COG'] = cog2ko_df['COG'].str.strip()
+    cog2ko_df = cog2ko_df[cog2ko_df['COG'].ne('')]
+
+    def join_kos(values):
+        """Combine KO lists, removing blanks and repeated KOs."""
+        kos = set()
+
+        for value in values.dropna():
+            for ko in value.split(','):
+                ko = ko.strip()
+                if ko:
+                    kos.add(ko)
+
+        return ','.join(sorted(kos))
+
+    # Consolidate duplicate COG keys before looking up annotations.
+    mapping = cog2ko_df.groupby('COG')['KO'].agg(join_kos)
+
+    # Assign one annotation string per ID without adding rows.
+    # Unmapped IDs receive an empty string.
+    result[out_col] = result[in_col].map(mapping).fillna('')
+
     return result
 
 
