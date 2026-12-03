@@ -10,7 +10,24 @@ from matplotlib import pyplot as plt, colors, colormaps
 import pandas as pd
 from re import search
 import sys
+from matplotlib.cm import ScalarMappable
 from matplotlib.colors import to_hex
+
+
+def expression_scale(df, vmax=None, colormap_name='viridis'):
+    '''
+    One scale factory shared by map and legend. Clipping (vmax) affects colours only.
+    '''
+    values = df.to_numpy(dtype=float)
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError('Expression must be finite and nonnegative')
+    if vmax is not None and (not np.isfinite(vmax) or vmax <= 0):
+        raise ValueError('vmax must be finite and greater than zero')
+    upper = float(vmax) if vmax is not None else (float(values.max()) if values.size else 0.0)
+    norm = colors.Normalize(vmin=0, vmax=upper if upper > 0 else 1.0, clip=True)    # Avoid a degenerate zero-to-zero legend for all-zero data.
+    cmap = (colors.LinearSegmentedColormap.from_list('white_red', ['#ffffff', '#8b0000'])       # optional true-white to dark-red map.
+            if colormap_name == 'white_red' else colormaps.get_cmap(colormap_name))
+    return norm, cmap
 
 
 def set_bgcolor(pathway_element, color):
@@ -100,13 +117,7 @@ def create_box_heatmap(rec_old, nrboxes, i, paired=True):
 
 
 def pdf2png(pdf_filename):
-    """
-    Converts a pdf file to a png file, RGB format - name changes, .pdf to .png
-    :param pdf_filename: str - filename of PDF file
-    """
-    bash_command = f'pdftoppm {pdf_filename} {pdf_filename.split(".pdf")[0]} -png'
-    run(bash_command.split())
-    os.rename(pdf_filename.replace('.pdf', '-1.png'), pdf_filename.replace('.pdf', '.png'))
+    run(['pdftoppm', '-singlefile', '-png', pdf_filename, os.path.splitext(pdf_filename)[0]], check=True)
 
 
 def resize_image(image_pil, ratio=None, width=None, height=None):
@@ -119,9 +130,9 @@ def resize_image(image_pil, ratio=None, width=None, height=None):
     """
     if ratio:
         return image_pil.resize((image_pil.width * ratio,
-                                 image_pil.height * ratio), Image.LANCZOS)
+                                 image_pil.height * ratio), Image.Resampling.LANCZOS)
     elif width and height:
-        return image_pil.resize((width, height), Image.LANCZOS)
+        return image_pil.resize((width, height), Image.Resampling.LANCZOS)
     else:
         return None
 
@@ -145,8 +156,8 @@ def add_blank_space(image_pil, width, height, image_mode='RGB'):
         resize_width = round(ratio_h * image_pil.width)
         resize_height = height
     image_resize = image_pil.resize((resize_width, resize_height),
-                                    Image.LANCZOS)
-    background = Image.new('RGB', (width, height), (255, 255, 255, 255))
+                                    Image.Resampling.LANCZOS)
+    background = Image.new('RGB', (width, height), (255, 255, 255))
     offset = (round((width - resize_width) / 2),
               round((height - resize_height) / 2))
     background.paste(image_resize, offset)
@@ -154,10 +165,7 @@ def add_blank_space(image_pil, width, height, image_mode='RGB'):
 
 
 def expand_by_list_column(df, column):
-    expanded_df = df.copy()
-    expanded_df = expanded_df.explode(column)
-    expanded_df.reset_index(drop=True, inplace=True)
-    return expanded_df.reset_index(drop=True)
+    return df.explode(column, ignore_index=True)
 
 
 def taxa_colors(hex_values=None, ncolor=1):
@@ -217,11 +225,9 @@ class KEGGPathwayMap:
 
             # Set name as most abundant EC number, if no EC numbers are available use KO
             # I haven't found a way to increase the font of the ECs/KOs on the map. It seems none is available at the moment
-            ecs = ec_list[i].split(',')
-            if len(ecs) > 0:
-                self.orthologs[i].graphics[0].name = max(set(ecs), key=ecs.count).split(':')[1]
-            else:
-                self.orthologs[i].graphics[0].name = orthologs_in_box[0].split(':')[1]
+            ecs = [value for value in ec_list[i].split(',') if value]       # empty strings are not EC labels; fall back to a real KO safely.
+            label = max(ecs, key=ecs.count) if ecs else orthologs_in_box[0]
+            self.orthologs[i].graphics[0].name = label.split(':')[-1]
 
     ############################################################################
     ####                          Operations                                ####
@@ -276,7 +282,7 @@ class KEGGPathwayMap:
             if self.orthologs[boxidx].graphics[0].width is not None:
                 create_tile_box(self.orthologs[boxidx])
 
-    def pathway_boxes_differential(self, df, colormap_name="viridis"):
+    def pathway_boxes_differential(self, df, colormap_name="viridis", vmax=None, norm=None, cmap=None):
         """
         Represents expression values present in a dataframe in the
         pathway map
@@ -285,12 +291,10 @@ class KEGGPathwayMap:
         pathway
         :param colormap_name: str representing a costum matplotlib colormap to be used
         """
-        norm = colors.Normalize(vmin=0, vmax=df.max().max())
-        cmap = colormaps.get_cmap(colormap_name)
-        # normalize values to put them between 0 and 1, and obtain RGB values
-        df = pd.DataFrame([[val for val in vals] for vals in cmap(norm(df))], columns=df.columns, index=df.index)
-        for col in df.columns:
-            df[col] = df[col].apply(to_hex)     # obtain HEX values
+        if norm is None or cmap is None:
+            norm, cmap = expression_scale(df, vmax, colormap_name)
+        df = pd.DataFrame([[to_hex(value) for value in row] for row in cmap(norm(df.to_numpy()))],
+                          columns=df.columns, index=df.index)
         nrboxes = len(df.columns)               # number of mini-boxes for each box
         for box in df.index.tolist():
             boxidx = self.ortho_ids_to_pos[box]     # get box index
@@ -329,6 +333,7 @@ class KEGGPathwayMap:
         bbox = bbox.transformed(fig.dpi_scale_trans.inverted())
 
         fig.savefig(filename, dpi="figure", bbox_inches=bbox)
+        plt.close(fig)      # do not accumulate legend figures across maps.
 
     def most_abundant_taxa(self, data, columns, taxa_column, number_of_taxa=10):
         """
@@ -364,7 +369,7 @@ class KEGGPathwayMap:
         box2taxon = {}
         if mmaps2taxa is not None:
             # for every taxon, check all boxes it is in, and save that info to box2taxon
-            data = data[data[taxa_column].isin(mmaps2taxa[self.name.split('ko')[1]]) &
+            data = data[data[taxa_column].isin(mmaps2taxa.get(self.name.split('ko')[1], [])) &      # .get(..., []) treats a pathway absent from all taxa as empty.
                         data[ko_column].isin(self.ko_boxes.keys())]
             taxa = self.most_abundant_taxa(data, samples, taxa_column, number_of_taxa=number_of_taxa)
             taxonomy_colors = taxa_colors(ncolor=len(taxa))
@@ -382,7 +387,7 @@ class KEGGPathwayMap:
                                 else:                                   # box has still no taxonomies assigned, and therefore is not present in box2taxon
                                     box2taxon[box] = [taxon]
             # boxes with KOs identified but not from the most abundant taxa are still identified in grey
-            df = data[(data[taxa_column].isin(mmaps2taxa[self.name.split('ko')[1]]) &
+            df = data[(data[taxa_column].isin(mmaps2taxa.get(self.name.split('ko')[1], [])) &
                        data[ko_column].isin(self.ko_boxes.keys())) & ~data[taxa_column].isin(taxa)]
             df = df[df.any(axis=1)]
             for ortholog in df[ko_column]:
@@ -401,10 +406,7 @@ class KEGGPathwayMap:
             for ortholog in df[ko_column]:
                 if ortholog in self.ko_boxes.keys():
                     for box in self.ko_boxes[ortholog]:
-                        if box in box2taxon.keys():
-                            box2taxon[box].append(grey_taxa)
-                        else:
-                            box2taxon[box] = [grey_taxa]
+                        box2taxon.setdefault(box, [grey_taxa])
         if len(box2taxon) == 0:
             print('No taxonomic information for this map!')
             return
@@ -424,17 +426,24 @@ class KEGGPathwayMap:
             df = pd.DataFrame(columns=['Box', 'Taxonomies'])
         df.to_csv(f'{output}/tsvs/potential_{name}.tsv', sep='\t', index=False)
 
-    def differential_colorbar(self, df, filename, colormap_name='viridis'):
-        fig_size = (2, 3)
-        mpb = plt.pcolormesh(df, cmap=colormap_name)
-        fig, ax = plt.subplots(figsize=fig_size)
-        plt.colorbar(mpb, ax=ax)
+    def differential_colorbar(self, df, filename, colormap_name='viridis', vmax=None, norm=None, cmap=None):
+        if norm is None or cmap is None:
+            norm, cmap = expression_scale(df, vmax, colormap_name)
+        fig, ax = plt.subplots(figsize=(2, 3))
+        mappable = ScalarMappable(norm=norm, cmap=cmap)
+        bar = fig.colorbar(mappable, ax=ax)
+        if vmax is not None:
+            ticks = np.linspace(0, norm.vmax, 5)
+            bar.set_ticks(ticks)
+            bar.set_ticklabels([f'{value:,.0f}' if value.is_integer() else f'{value:g}' for value in ticks[:-1]]
+                              + [f'{norm.vmax:,.0f}+' if norm.vmax.is_integer() else f'{norm.vmax:g}+'])
         ax.remove()
-        plt.savefig(filename, bbox_inches='tight')
+        fig.savefig(filename, bbox_inches='tight')
+        plt.close(fig)  # release each figure when processing many pathways.
 
     def differential_expression_sample(
             self, data, samples, ko_column, mmaps2taxa, taxa_column='Taxonomic lineage (GENUS)', output=None,
-            colormap_name='viridis'):
+            colormap_name='viridis', vmax=None):
         """
         Represents in small heatmaps the expression levels of each sample on the
         dataset present in the given pathway map.
@@ -447,8 +456,8 @@ class KEGGPathwayMap:
         :param colormap_name: string - name of colormap to use
         """
         if mmaps2taxa is not None:
-            data = data[data[taxa_column].isin(mmaps2taxa[self.name.split('ko')[1]])]
-        df = data.groupby(ko_column)[samples + [ko_column]].sum(numeric_only=True)
+            data = data[data[taxa_column].isin(mmaps2taxa.get(self.name.split('ko')[1], []))]   # .get(..., []) treats a pathway absent from all taxa as empty.
+        df = data.groupby(ko_column)[samples].sum()
         df = df[df.any(axis=1)]
         df['Boxes'] = [self.ko_boxes[ko] if ko in self.ko_boxes.keys() else np.nan for ko in df.index]
         df = df[df['Boxes'].notnull()]
@@ -459,10 +468,12 @@ class KEGGPathwayMap:
         df = df.groupby('Boxes')[samples].sum()
         name = self.name.split(':')[-1]
         df.to_csv(f'{output}/tsvs/differential_{name}.tsv', sep='\t')
-        self.pathway_boxes_differential(df, colormap_name=colormap_name)
+        norm, cmap = expression_scale(df, vmax, colormap_name)
+        self.pathway_boxes_differential(df, colormap_name=colormap_name, norm=norm, cmap=cmap)
         self.to_pdf(f'{output}/maps/differential_{name}.pdf')
         self.differential_colorbar(
-            df, f'{output}/maps/differential_{name}_legend.png', colormap_name=colormap_name)
+            df, f'{output}/maps/differential_{name}_legend.png', colormap_name=colormap_name,
+            vmax=vmax, norm=norm, cmap=cmap)
         self.add_legend(
             f'{output}/maps/differential_{name}.pdf', f'{output}/maps/differential_{name}_legend.png',
             f'{output}/maps/differential_{self.title.replace("/", "|")}.png')

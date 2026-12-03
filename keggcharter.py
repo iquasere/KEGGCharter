@@ -2,7 +2,7 @@
 
 import argparse
 from argparse import ArgumentParser, ArgumentTypeError
-from multiprocessing import Manager, cpu_count
+from multiprocessing import Pool, cpu_count
 from typing import Dict, List, Union
 import numpy as np
 import os
@@ -21,8 +21,9 @@ import re
 import requests
 from lxml import html
 from keggpathway_map import KEGGPathwayMap, expand_by_list_column
+from urllib.error import HTTPError, URLError
 
-__version__ = "1.1.2"
+__version__ = "1.2.0"
 
 
 def get_arguments():
@@ -35,7 +36,7 @@ def get_arguments():
         "-rd", "--resources-directory", default=sys.path[0], help="Directory for storing KGML and CSV files.")
     parser.add_argument(
         "-mm", "--metabolic-maps", help="IDs of metabolic maps to output",
-        default=','.join(keggcharter_prokaryotic_maps()))
+        default=None)
     parser.add_argument("-qcol", "--quantification-columns", help="Names of columns with quantification")
     parser.add_argument(
         "-dq", "--distribute-quantification", default=False, action="store_true",
@@ -74,6 +75,8 @@ def get_arguments():
     parser.add_argument(
         "--differential-colormap", default='viridis',
         help="Matplotlib color map to use for differential maps [viridis]")
+    parser.add_argument('--differential-vmax', type=float, default=None,
+                    help='Colour scale maximum, e.g. 10000; larger box totals use the top colour.')
     parser.add_argument(
         "--resume", action="store_true", default=False,
         help="If data inputed has already been analyzed by KEGGCharter.")
@@ -85,33 +88,36 @@ def get_arguments():
         help="Outputs KEGG maps IDs and descriptions to the console (so you may pick the ones you want!)")
 
     args = parser.parse_args()
+    if args.differential_vmax is not None and (             # reject invalid scales before downloading resources
+            not np.isfinite(args.differential_vmax) or args.differential_vmax <= 0):
+        parser.error('--differential-vmax must be a finite number greater than zero')
+    if args.step <= 0 or args.threads <= 0:
+        parser.error('--step and --threads must be greater than zero')
     if args.show_available_maps:
         print(kegg_metabolic_maps().to_string(index=False))
         sys.exit()
     if not (args.kegg_column or args.ko_column or args.ec_column or args.cog_column):
         sys.exit('Need to specify a column with either KEGG IDs, KOs, EC numbers or COGs!')
     args.output = args.output.rstrip('/')
-    if not hasattr(args, 'quantification_columns'):
-        input_quantification = str2bool(
-            'No quantification columns specified! Do you want to use mock quantification? '
-            'See https://github.com/iquasere/KEGGCharter#mock-imputation-of-quantification-and-taxonomy for more '
-            'details. [y/N]')
-        if input_quantification:
-            args.input_quantification = True
-        else:
-            exit('No quantification columns specified!')
+    if not args.file:
+        parser.error('--file is required')
+    if not args.quantification_columns and not args.input_quantification:
+        parser.error('Specify --quantification-columns or --input-quantification')
+    if not args.taxa_column and not args.input_taxonomy:
+        parser.error('Specify --taxa-column or --input-taxonomy')
+    if not args.metabolic_maps:
+        args.metabolic_maps = ','.join(keggcharter_prokaryotic_maps())
     return args
 
 
 def str2bool(v):
     if v.lower() == 'auto':
         return 'auto'
-    elif v.lower() in ('yes', 'true', 't', 'y', '1'):
+    if v.lower() in ('yes', 'true', 't', 'y', '1'):
         return True
-    elif v.lower() in ('no', 'false', 'f', 'n', '0'):
+    if v.lower() in ('no', 'false', 'f', 'n', '0'):
         return False
-    else:
-        raise ArgumentTypeError('Boolean value expected.')
+    raise ArgumentTypeError('Boolean value expected.')
 
 
 def timed_message(message):
@@ -125,8 +131,55 @@ def run_command(bash_command, print_command=True, stdout=None, stderr=None):
 
 
 def download_organism(directory):
-    if not os.path.isfile(f"{directory}/organism"):
-        run_command(f'wget http://rest.kegg.jp/list/organism -P {directory}')
+    target = Path(directory) / 'organism'
+    if target.is_file() and target.stat().st_size > 0:
+        return
+    
+    try:
+        # Prefer the original table when the endpoint works. But it hasn't been working lately
+        with kegg_list('organism') as response:
+            text = response.read()
+
+        if not text.strip():
+            raise ValueError('KEGG returned an empty organism list')
+
+    except (HTTPError, URLError, TimeoutError, ValueError) as error:
+        print(f'Could not retrieve organism list: {error}. Trying genome list.')
+
+        # If the fallback also fails, let its exception reach the caller.
+        with kegg_list('genome') as response:
+            genome_text = response.read()
+
+        rows = []
+
+        for line in genome_text.splitlines():
+            if not line.strip():
+                continue
+
+            genome_id, tab, description = line.partition('\t')
+            prefix, separator, name = description.partition(';')
+
+            if not (
+                tab and separator
+                and genome_id.strip()
+                and prefix.strip()
+                and name.strip()
+            ):
+                raise ValueError(f'Unexpected KEGG genome entry: {line!r}')
+
+            # Match the column positions expected by parse_organism().
+            rows.append(
+                f'{genome_id.strip()}\t{prefix.strip()}\t{name.strip()}\n'
+            )
+
+        if not rows:
+            raise ValueError('KEGG returned an empty genome list')
+
+        text = ''.join(rows)
+
+    # Both successful download paths finish here.
+    # Filesystem errors propagate instead of triggering the fallback.
+    target.write_text(text, encoding='utf-8')
 
 
 def read_input():
@@ -145,21 +198,20 @@ def read_input():
         args.quantification_columns = ['Quantification (KEGGCharter)']
     if args.input_taxonomy:
         data['Taxon (KEGGCharter)'] = [args.input_taxonomy] * len(data)
-        args.taxa_column = ['Taxon (KEGGCharter)']
+        args.taxa_column = 'Taxon (KEGGCharter)'
         args.taxa_list = args.input_taxonomy
     timed_message('Arguments valid.')
     return args, data
 
 
 def bad_value(cell_value, pattern):
-    if type(cell_value) == float:
+    '''
+    Checks the patterns on the next function, and validates the values of columns against them
+    '''
+    if pd.isna(cell_value):
         return False
-    pattern = re.compile(pattern)
-    values = cell_value.split(',')
-    for val in values:
-        if not pattern.match(val):
-            return True
-    return False
+    return any(re.fullmatch(pattern, value.strip()) is None
+               for value in str(cell_value).split(','))
 
 
 def read_input_file(args: argparse.Namespace) -> pd.DataFrame:
@@ -175,7 +227,7 @@ def read_input_file(args: argparse.Namespace) -> pd.DataFrame:
         sys.exit(f'Failure to read file! Input file can only be Excel (ending in .xlsx) or TSV.\n{e}')
     # check if all columns supposed to be in the input data are in the input data
     for col in [args.taxa_column, args.kegg_column, args.ko_column, args.ec_column, args.cog_column
-                ] + args.quantification_columns if args.quantification_columns else []:
+                ] + (args.quantification_columns or []):
         if col:
             if col not in result.columns:
                 sys.exit(f'"{col}" column not in input file! Exiting...')
@@ -190,6 +242,16 @@ def read_input_file(args: argparse.Namespace) -> pd.DataFrame:
             if result[getattr(args, col)].apply(bad_value, pattern=patterns[col][0]).sum() > 0:
                 sys.exit(f"Invalid format for '{getattr(args, col)}' column. Use only '{patterns[col][1]}' format, "
                          f"optionally separated by commas.")
+    for attr in ['kegg_column', 'ko_column', 'ec_column', 'cog_column']:
+        col = getattr(args, attr)
+        if col:
+            result[col] = result[col].apply(
+                lambda value: ','.join(part.strip() for part in str(value).split(','))
+                if pd.notna(value) else value)
+    for col in args.quantification_columns or []:
+        result[col] = pd.to_numeric(result[col], errors='raise')
+        if not np.isfinite(result[col].to_numpy(dtype=float)).all() or (result[col] < 0).any():
+            raise ValueError(f'{col}: expression must be finite, nonnegative and not missing')
     return result
 
 
@@ -260,7 +322,9 @@ def get_ko_html(ko: str, verbose: bool = False) -> Union[str, None]:
     max_tries = 3
     while tries < max_tries:
         try:
-            res = requests.get(f'https://www.genome.jp/dbget-bin/www_bget?ko:{ko}').text
+            response = requests.get(f'https://www.genome.jp/dbget-bin/www_bget?ko:{ko}', timeout=60)            # prevent an unresponsive server from hanging a worker indefinitely
+            response.raise_for_status()
+            res = response.text
             if '403 Forbidden' not in res:
                 sleep(3 * tries)
                 return res
@@ -279,14 +343,13 @@ def get_kos_htmls(kos: List[str]) -> Dict[str, str]:
 
 
 def get_kos_htmls_multiprocess(kos: List[str], threads: int = 15) -> Dict[str, html.HtmlElement]:
-    kos_groups = split_list(kos, threads)
-    kos_strs = {}
-    with Manager() as m:
-        with m.Pool() as p:
-            result = p.map(get_kos_htmls, [kos_group for kos_group in kos_groups])
-    for res in result:
-        kos_strs = {**kos_strs, **res}
-    return {ko: html.fromstring(ko_str) for ko, ko_str in kos_strs.items() if ko_str is not None}
+    if not kos:
+        return {}
+    with Pool(processes=min(threads, len(kos))) as pool:
+        groups = list(split_list(kos, min(threads, len(kos))))
+        results = pool.map(get_kos_htmls, groups)
+    ko_strings = {ko: value for group in results for ko, value in group.items()}
+    return {ko: html.fromstring(value) for ko, value in ko_strings.items() if value is not None}
 
 
 def fix_cogs(cog):
@@ -304,11 +367,17 @@ def fix_cogs(cog):
 def make_cog2ko(output: str, threads: int = 15) -> pd.DataFrame:
     kos = pd.read_csv(StringIO(kegg_list('ko').read()), sep='\t', header=None)[0].tolist()
     ko_htmls = get_kos_htmls_multiprocess(kos, threads=threads)
-    while len(ko_htmls) < len(kos):     # this should only be required one time, but who knows. Last time, 3 % failed (921 of 26430)
-        sleep(600)
-        new_kos = [ko for ko in kos if ko not in ko_htmls.keys()]
-        new_ko_htmls = get_kos_htmls_multiprocess(new_kos, threads=threads)
-        ko_htmls = {**ko_htmls, **new_ko_htmls}
+    for attempt in range(2):
+        if len(ko_htmls) == len(kos):
+            break
+        # Retry only missing pages.
+        if len(ko_htmls) < len(kos):     # this should only be required one time, but who knows. Last time, 3 % failed (921 of 26430)
+            sleep(600)
+            new_kos = [ko for ko in kos if ko not in ko_htmls.keys()]
+            new_ko_htmls = get_kos_htmls_multiprocess(new_kos, threads=threads)
+            ko_htmls = {**ko_htmls, **new_ko_htmls}
+    if len(ko_htmls) < len(kos):
+        raise RuntimeError('COG database download incomplete; retry later')
     result = {}
     for ko in tqdm(ko_htmls.keys(), ascii=' >=', desc='Extracting COGs from KOs HTMLs'):    # not tqdm(kos) because some might have not been found, this is safer
         result[ko] = []
@@ -359,60 +428,62 @@ def id2id(input_ids: list, in_col: str, out_col: str, in_type: str, out_type: st
     :param in_type: (str) - type of input IDs
     :param out_type: (str) - database to convert IDs to
     :param step: (int) - will convert "step" KEGG IDs at a time
-    :return: (list) - (list,list) - KEGG ID genes converted and ko IDs
+    :return: (pd.DataFrame) - DataFrame with input IDs and converted IDs
     """
-    result = pd.DataFrame(columns=[in_col, out_col])
-    if len(input_ids) == 0:
-        return result
-    type_to_desc = {'kegg': 'KEGG IDs', 'ko': 'KOs', 'ec': 'EC numbers', 'enzyme': 'EC numbers'}
-    desc = f'Converting {len(input_ids)} {type_to_desc[in_type]} to {type_to_desc[out_type]} through the KEGG API'
-    for i in tqdm(range(0, len(input_ids), step), desc=desc, ascii=' >='):
-        j = min(i + step, len(input_ids))
-        try:
-            result = pd.concat([result, pd.read_csv(
-                kegg_link(out_type, input_ids[i:j]), sep='\t', names=[in_col, out_col])])
-        except Exception as e:
-            print(f'IDs conversion broke at index {i}; Error: {e}; Trying again...')
-            try:        # try a second time. The API is robust, and it's unusual to fail a third time
-                result = pd.concat([result, pd.read_csv(
-                    kegg_link(out_type, input_ids[i:j]), sep='\t', names=[in_col, out_col])])
-            except Exception as e:
-                print(f'IDs conversion broke at index {i} again; Error: {e}')
-    if in_type == 'ko':
-        result[in_col] = result[in_col].apply(lambda x: x.split('ko:')[-1])
-    elif in_type == 'ec':
-        result[in_col] = result[in_col].apply(lambda x: x.split('ec:')[-1])
-    if out_type == 'ko':
-        result[out_col] = result[out_col].apply(lambda x: x.split('ko:')[-1] if type(x) != float else x)
-    elif out_type == 'enzyme':
-        result[out_col] = result[out_col].apply(lambda x: x.split('ec:')[-1] if type(x) != float else x)
-    result = result.groupby(in_col)[out_col].agg(lambda x: ','.join(map(str, x))).reset_index()
-    return result
+    ids = list(dict.fromkeys(value for value in input_ids if value))
+    frames = []
+    if step <= 0:
+        raise ValueError('step must be greater than zero')
+    for i in tqdm(range(0, len(ids), step), desc=f'Converting {in_type} to {out_type}', ascii=' >='):
+        for attempt in range(3):
+            try:
+                text = kegg_link(out_type, ids[i:i + step]).read()
+                if text.strip():
+                    frames.append(pd.read_csv(StringIO(text), sep='\t', names=[in_col, out_col]))
+                break
+            except Exception:
+                if attempt == 2:
+                    raise           # fail visibly rather than silently losing a batch of annotations.
+                sleep(attempt + 1)
+    if not frames:
+        return pd.DataFrame(columns=[in_col, out_col])
+    result = pd.concat(frames, ignore_index=True)
+    if in_type in ('ko', 'ec'):
+        result[in_col] = result[in_col].str.split(':', n=1).str[-1]
+    if out_type in ('ko', 'enzyme'):
+        result[out_col] = result[out_col].str.split(':', n=1).str[-1]
+    return result.groupby(in_col, as_index=False)[out_col].agg(
+        lambda values: ','.join(sorted(set(values))))
 
 
-def ids_xref(
-        data: pd.DataFrame, in_col: str, out_col: str, in_type: str, cog2ko_file: str = None, step: int = 150,
-        threads: int = 15) -> pd.DataFrame:
-    data[f'{in_col}_split'] = data[in_col].apply(lambda x: x.split(',') if type(x) != float else x)    # split by comma
-    data = expand_by_list_column(data, column=f'{in_col}_split')
-    ids = ','.join(data[f'{in_col}_split'].dropna().unique()).split(',')    # KEGGCharter only accepts "," as separator
-    if in_type == 'kegg':
-        new_ids = id2id(ids, f'{in_col}_split', out_col, in_type='kegg', out_type='ko', step=step)
-    elif in_type == 'ko':
-        new_ids = id2id(ids, f'{in_col}_split', out_col, in_type='ko', out_type='enzyme', step=step)
-    elif in_type == 'ec':
-        new_ids = id2id(ids, f'{in_col}_split', out_col, in_type='ec', out_type='ko', step=step)
-    elif in_type == 'cog':
-        if cog2ko_file is None:       # this is only for me, if I forget
-            sys.exit('Must specify resources_dir when mapping COGs!')
-        new_ids = cog2ko(ids, f'{in_col}_split', out_col, cog2ko_file=cog2ko_file, threads=threads)
+def ids_xref(data: pd.DataFrame, in_col: str, out_col: str, in_type: str,
+             cog2ko_file: str = None, step: int = 150, threads: int = 15) -> pd.DataFrame:
+    lookup = data[[in_col]].dropna().drop_duplicates().copy()
+    lookup['_id'] = lookup[in_col].str.split(',')
+    lookup = lookup.explode('_id')
+    lookup['_id'] = lookup['_id'].str.strip()
+    lookup = lookup[lookup['_id'].ne('')]
+    ids = lookup['_id'].unique().tolist()
+    if in_type == 'cog':
+        if cog2ko_file is None:
+            raise ValueError('Must specify cog2ko_file when mapping COGs')
+        mapped = cog2ko(ids, '_id', out_col, cog2ko_file, threads=threads)
+    elif in_type in ('kegg', 'ko', 'ec'):
+        mapped = id2id(ids, '_id', out_col, in_type,
+                       'enzyme' if in_type == 'ko' else 'ko', step=step)
     else:
-        raise ValueError('ids_type must be one of: kegg, ko, ec, cog')
-    merged = pd.merge(data[[in_col, f'{in_col}_split']], new_ids, on=f'{in_col}_split', how='left')
-    merged = merged.groupby(in_col)[out_col].apply(
-        lambda x: ','.join(set([val for val in x if type(val) != float]))).reset_index()
-    del data[f'{in_col}_split']
-    return pd.merge(data, merged, on=in_col, how='left')
+        raise ValueError('in_type must be kegg, ko, ec or cog')
+    if mapped.empty:
+        result = data.copy()
+        result[out_col] = ''
+        return result
+    lookup = lookup.merge(mapped, on='_id', how='left', validate='many_to_one')
+    grouped = lookup.groupby(in_col)[out_col].agg(
+        lambda values: ','.join(sorted({item for value in values.dropna()
+                                       for item in value.split(',') if item})))
+    result = data.copy()
+    result[out_col] = result[in_col].map(grouped).fillna('')
+    return result
 
 
 def get_cross_references(
@@ -439,7 +510,6 @@ def get_cross_references(
             data, in_col=cog_column, out_col='KO (cog-column)', in_type='cog', cog2ko_file=cog2ko_file,
             threads=threads)
         ko_cols.append('KO (cog-column)')
-    data.drop_duplicates(inplace=True)
     # join all unique KOs in a column
     data['KO (KEGGCharter)'] = data[ko_cols].apply(
         lambda x: ','.join([elem for elem in x if type(elem) != float]), axis=1)
@@ -453,26 +523,23 @@ def get_cross_references(
     return data
 
 
-def prepare_data_for_charting(
-        data: pd.DataFrame, mt_cols: str = None, ko_column: str = 'KO (KEGGCharter)',
-        distribute_quantification: bool = False):
-    """
-    This function expands the dataframe by the KO column, so that each row has only one KO.
-    """
+def prepare_data_for_charting(data: pd.DataFrame, mt_cols=None,
+                              ko_column='KO (KEGGCharter)', distribute_quantification=False):
     timed_message('Preparing data for charting.')
-    data = data[data[ko_column].notnull()].reset_index(drop=True)
-    data[ko_column] = data[ko_column].apply(lambda x: x.split(','))     # for lines with multiple KOs
-    if distribute_quantification:           # Divide the quantification by the number of KOs in the column
-        if mt_cols is not None:
-            for col in mt_cols:
-                data[col] = data[col] / data[ko_column].apply(lambda x: len(x))
-    data = expand_by_list_column(data, column=ko_column)
-    return data
+    data = data.copy()
+    data[ko_column] = data[ko_column].fillna('').apply(
+        lambda value: sorted({ko.strip() for ko in value.split(',') if ko.strip()}))
+    lengths = data[ko_column].str.len()
+    data = data[lengths.gt(0)].copy()
+    if distribute_quantification and mt_cols:
+        data[mt_cols] = data[mt_cols].div(lengths.loc[data.index], axis=0)      # div(..., axis=0) divides every sample by its row's KO count in one operation.
+    return expand_by_list_column(data, ko_column)
 
 
 # Get metabolic maps from KEGG Pathway
-def keggcharter_prokaryotic_maps(file=f'{sys.path[0]}/KEGGCharter_prokaryotic_maps.txt'):
-    return open(file).read().split('\n')
+def keggcharter_prokaryotic_maps(file=None):
+    file = Path(file) if file else Path(__file__).with_name('KEGGCharter_prokaryotic_maps.txt')
+    return [line.strip() for line in file.read_text().splitlines() if line.strip()]
 
 
 def kegg_metabolic_maps():
@@ -487,22 +554,16 @@ def kegg_metabolic_maps():
 
 
 def get_kgml(mmap, output, organism='ko', max_tries=3):
-    """
-    This function is confusing, in that it both writes the KGML, and parses it.
-    Still, it works, and for now that's enough.
-    """
-    tries = 0
-    while tries < max_tries:
+    for attempt in range(max_tries):
         try:
-            data = kegg_get(f"{organism}{mmap}", "kgml").read()
-            with open(output, 'w') as f:
-                if len(data) > 1:
-                    f.write(data)
-                    return KGML_parser.read(data)
-                return None
-        except Exception as e:
-            print(f'Error: {e}.{" Trying again..." if tries < max_tries else ""}')
-            tries += 1
+            text = kegg_get(f'{organism}{mmap}', 'kgml').read()
+            pathway = KGML_parser.read(StringIO(text))              # validate XML before caching it; a failed/empty response must not poison the cache.
+            Path(output).write_text(text, encoding='utf-8')
+            return pathway
+        except Exception as error:
+            print(f'KGML {organism}{mmap}: {error}')
+            if attempt + 1 < max_tries:
+                sleep(attempt + 1)
     return None
 
 
@@ -511,61 +572,46 @@ def glob_re(pattern, strings):
 
 
 def get_kgmls(mmaps, out_dir, max_tries=3, org='ko'):
-    maps_done = [
-        filename.split(org)[-1].rstrip('.xml') for filename in glob_re(fr'{org}\d+\.xml', os.listdir(out_dir))]
-    mmap_to_orthologs = {}
-    i = 1
-    for mmap in tqdm(mmaps, desc=f'Checking on [{len(mmaps)}] KGMLs for taxon [{org}]', ascii=' >='):
-        if mmap in maps_done:          # maps already done will have their orthologs and genes put in
-            parsed = KGML_parser.read(open(f'{out_dir}/{org}{mmap}.xml'))
-            mmap_to_orthologs[mmap] = [orth.id for orth in parsed.orthologs] + [gene.id for gene in parsed.genes]
-            continue
-        tries = 0
-        done = False
-        while tries < max_tries and not done:
-            orthologs = [orth.id for orth in get_kgml(mmap, f'{out_dir}/{org}{mmap}.xml', organism=org).orthologs]
-            genes = [gene.id for gene in get_kgml(mmap, f'{out_dir}/{org}{mmap}.xml', organism=org).genes]
-            mmap_to_orthologs[mmap] = orthologs + genes
-            done = True
-        i += 1
-    return mmap_to_orthologs
+    result = {}
+    for mmap in tqdm(mmaps, desc=f'Checking KGMLs for {org}', ascii=' >='):
+        target = Path(out_dir) / f'{org}{mmap}.xml'
+        parsed = None
+        if target.is_file():
+            try:
+                with target.open() as handle:  # with closes the file even if parsing raises.
+                    parsed = KGML_parser.read(handle)
+            except Exception:
+                pass  # Invalid cached XML is downloaded again below.
+        if parsed is None:
+            parsed = get_kgml(mmap, target, organism=org, max_tries=max_tries)
+        if parsed is None:
+            raise RuntimeError(f'Could not obtain {org}{mmap} after {max_tries} attempts')
+        result[mmap] = [entry.id for entry in parsed.orthologs + parsed.genes]
+    return result
 
 
 def set_text_boxes_kgml(kgml_filename, out_filename, desc=''):
-    handler = KGML_parser.read(open(kgml_filename))
-    # Set text in boxes to EC numbers
-    with open(out_filename, 'w') as f:
-        for ortholog_rec in tqdm(handler.orthologs, desc=desc, ascii=' >='):
-            lines = []
-            kos = ortholog_rec.name.split()
-            lines += kegg_link("enzyme", kos).read().split('\n')
-            ecs = [line.split('\t')[1] for line in lines if len(line) > 0]
-            if len(ecs) > 0:
-                f.write(f'{",".join(ecs)}\n')
-            else:
-                f.write(f'{",".join(kos)}\n')
+    with open(kgml_filename) as handle:
+        pathway = KGML_parser.read(handle)
+    kos = sorted({ko for entry in pathway.orthologs for ko in entry.name.split()})
+    links = id2id(kos, 'KO', 'EC', in_type='ko', out_type='enzyme', step=40)
+    ko_to_ec = links.set_index('KO')['EC'].to_dict()
+    with open(out_filename, 'w') as handle:
+        for entry in pathway.orthologs:
+            labels = []
+            for ko in entry.name.split():
+                labels.extend('ec:' + ec for ec in ko_to_ec.get(ko.split(':')[-1], '').split(',') if ec)
+            handle.write(','.join(labels or entry.name.split()) + '\n')
 
 
 def taxon2prefix(taxon_name, organism_df):
-    """
-    :param taxon_name: str - e.g. Pongo abelii (Sumatran orangutan)
-    :param organism_df: pandas.DataFrame - organism file, index = taxa names, column names = KEGG prefix, ...
-    :returns str - KEGG prefix of taxon name
-    """
     if taxon_name == 'ko':
         return 'ko'
-    if taxon_name in organism_df.index:                     # taxon is found as it is
-        if len(organism_df.loc[taxon_name]) > 1:
-            return organism_df.loc[taxon_name, 'prefix'][0]
-        return organism_df.loc[taxon_name, 'prefix']
-    if taxon_name.split(' (')[0] in organism_df.index:      # Homo sapiens (human) -> Homo sapiens
-        if len(organism_df.loc[taxon_name.split(' (')[0]]) > 1:
-            return organism_df.loc[taxon_name.split(' (')[0], 'prefix'][0]
-        return organism_df.loc[taxon_name.split(' (')[0], 'prefix']
-    possible_prefixes = organism_df[organism_df.index.str.contains(taxon_name)].prefix.tolist()
-    if len(possible_prefixes) > 0:
-        return possible_prefixes[0]                         # select the first strain
-    return None         # not found in taxon to KEGG prefix conversion
+    for candidate in (taxon_name, taxon_name.split(' (')[0]):
+        if candidate in organism_df.index:
+            return organism_df.loc[[candidate], 'prefix'].iloc[0]
+    matches = organism_df[organism_df.index.str.contains(taxon_name, regex=False, na=False)]
+    return None if matches.empty else matches['prefix'].iloc[0]
 
 
 def get_taxon_maps(kegg_prefix, max_tries=3):
@@ -612,7 +658,7 @@ def get_taxon_to_mmap_to_orthologs(
         timed_message('Obtaining KEGG prefixes from inputted taxa')
         kegg_prefixes = [(taxon, taxon2prefix(taxon, taxa_df)) for taxon in taxa]
         for taxon, kegg_prefix in tqdm(
-                kegg_prefixes, desc=f'Getting information for {len(kegg_prefixes) - 1} taxa', ascii=' >='):
+                kegg_prefixes, desc=f'Getting information for {len(kegg_prefixes) - 1} taxa'):      # keep ascii bold here
             if kegg_prefix is not None:
                 taxon_mmaps = get_taxon_maps(kegg_prefix)
                 taxon_mmaps = [mmap for mmap in taxon_mmaps if mmap in metabolic_maps]  # select only inputted maps
@@ -648,7 +694,7 @@ def get_mmaps2taxa(taxon_to_mmap_to_orthologs):
 def chart_map(
         kgml_filename, ec_list, data, taxon_to_mmap_to_orthologs, mmaps2taxa, output=None, ko_column=None,
         taxa_column=None, quantification_columns=None, number_of_taxa=10, grey_taxa='Other taxa',
-        differential_colormap='viridis'):
+        differential_colormap='viridis', differential_vmax=None):
     mmap = KGML_parser.read(open(kgml_filename))
     kegg_pathway_map = KEGGPathwayMap(pathway=mmap, ec_list=ec_list)
     kegg_pathway_map.genomic_potential_taxa(
@@ -659,7 +705,7 @@ def chart_map(
     kegg_pathway_map = KEGGPathwayMap(pathway=mmap, ec_list=ec_list)
     kegg_pathway_map.differential_expression_sample(
         data, quantification_columns, ko_column, mmaps2taxa=mmaps2taxa, taxa_column=taxa_column, output=output,
-        colormap_name=differential_colormap)
+        colormap_name=differential_colormap, vmax=differential_vmax)
     plt.close()
 
 
@@ -713,7 +759,8 @@ def main():
                 quantification_columns=args.quantification_columns,
                 number_of_taxa=args.number_of_taxa,
                 grey_taxa=('Other taxa' if args.input_taxonomy is None else args.input_taxonomy),
-                differential_colormap=args.differential_colormap)
+                differential_colormap=args.differential_colormap,
+                differential_vmax=args.differential_vmax)
         else:
             print(f'Analysis of map {args.metabolic_maps[i]} failed! Map might have been deleted, '
                   f'for more info raise an issue at https://github.com/iquasere/KEGGCharter/issues')
