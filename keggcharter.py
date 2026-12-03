@@ -249,7 +249,7 @@ def read_input_file(args: argparse.Namespace) -> pd.DataFrame:
                 lambda value: ','.join(part.strip() for part in str(value).split(','))
                 if pd.notna(value) else value)
     for col in args.quantification_columns or []:
-        result[col] = pd.to_numeric(result[col], errors='raise')
+        result[col] = pd.to_numeric(result[col], errors='raise').fillna(0)
         if not np.isfinite(result[col].to_numpy(dtype=float)).all() or (result[col] < 0).any():
             raise ValueError(f'{col}: expression must be finite, nonnegative and not missing')
     return result
