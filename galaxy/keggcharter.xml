@@ -1,0 +1,188 @@
+<!-- Galaxy form, dependency, command, output collections, help, and integration tests. -->
+<tool id="keggcharter" name="KEGGCharter" version="1.2.0+galaxy0" profile="24.0">
+  <description>visualize expression and taxonomic potential on KEGG pathways</description>
+  <requirements>
+    <requirement type="package" version="1.2.0">keggcharter</requirement>
+  </requirements>
+  <version_command>keggcharter --version</version_command>
+  <!-- User-controlled values travel through JSON, not shell interpolation. -->
+  <command detect_errors="exit_code"><![CDATA[
+    python '$__tool_directory__/galaxy_keggcharter.py'
+      --input '$input'
+      --settings '$settings'
+      --threads "\${GALAXY_SLOTS:-1}"
+      --gallery '$gallery'
+      --gallery-assets '$gallery.extra_files_path'
+      --manifest '$manifest'
+      --log '$run_log'
+  ]]></command>
+  <configfiles>
+    <inputs name="settings"/>
+  </configfiles>
+  <inputs>
+    <param name="input" type="data" format="tabular" label="Annotations and expression table"
+      help="Upload a tab-separated table with a header row. Blank annotation cells are allowed. Convert Excel files to tabular first."/>
+    <section name="annotations" title="Annotation columns" expanded="true">
+      <param name="kegg" type="data_column" data_ref="input" optional="true" use_header_names="true"
+        label="KEGG gene IDs" help="For example hsa:60. Select at least one annotation column below or here."/>
+      <param name="ko" type="data_column" data_ref="input" optional="true" use_header_names="true"
+        label="KO identifiers" help="For example K00844. KEGGCharter may broaden KO annotations through shared EC numbers."/>
+      <param name="ec" type="data_column" data_ref="input" optional="true" use_header_names="true" label="EC numbers"/>
+      <param name="cog" type="data_column" data_ref="input" optional="true" use_header_names="true"
+        label="COG identifiers" help="Requires the COG mapping table bundled with the installed package. The wrapper will not rebuild it by scraping KEGG."/>
+    </section>
+    <conditional name="quantification">
+      <param name="mode" type="select" label="Quantification">
+        <option value="measured" selected="true">Use expression columns</option>
+        <option value="mock">Assign a count of one to each input observation</option>
+      </param>
+      <when value="measured">
+        <param name="columns" type="data_column" data_ref="input" multiple="true" optional="false"
+          numerical="true" use_header_names="true" label="Expression columns"
+          help="Select one or more columns of finite, nonnegative numbers. Sample header names cannot contain commas."/>
+      </when>
+      <when value="mock"/>
+    </conditional>
+    <conditional name="taxonomy">
+      <param name="mode" type="select" label="Taxonomy">
+        <option value="single" selected="true">One community label (no species-specific filtering)</option>
+        <option value="column">Use a taxonomy column</option>
+      </param>
+      <when value="single">
+        <param name="label" type="text" value="Community" label="Community label">
+          <validator type="empty_field"/>
+        </param>
+      </when>
+      <when value="column">
+        <param name="column" type="data_column" data_ref="input" use_header_names="true" label="Taxonomy column"
+          help="Use species names recognized by KEGG, such as Homo sapiens or Mus musculus."/>
+        <param name="number" type="integer" value="9" min="1" max="9" label="Number of individually coloured taxa"
+          help="Remaining taxa use Other taxa. Limited to nine because the upstream renderer has ten slots including Other taxa."/>
+        <param name="map_all" type="boolean" checked="false" label="Ignore species-specific KEGG pathway restrictions"/>
+        <param name="include_missing" type="boolean" checked="false" label="Include taxa absent from KEGG Genomes"
+          help="These taxa use the reference KO map. This setting is redundant when species restrictions are ignored."/>
+      </when>
+    </conditional>
+    <param name="maps" type="text" value="04814" label="KEGG pathway numbers"
+      help="Comma-separated five-digit IDs, e.g. 04814 for Motor proteins or 00680 for Methane metabolism.">
+      <validator type="regex" message="Use five-digit pathway numbers separated by commas.">^\s*[0-9]{5}(\s*,\s*[0-9]{5})*\s*$</validator>
+    </param>
+    <section name="display" title="Expression colours and annotation allocation" expanded="false">
+      <param name="colormap" type="select" label="Expression palette">
+        <option value="viridis" selected="true">Viridis</option>
+        <option value="white_red">White to dark red</option>
+        <option value="Reds">Reds</option>
+        <option value="magma">Magma</option>
+        <option value="cividis">Cividis</option>
+      </param>
+      <param name="vmax" type="float" optional="true" min="0" label="Colour-scale ceiling"
+        help="Leave blank for automatic scaling. A supplied value must be greater than zero, e.g. 10000. Exported counts remain unchanged."/>
+      <param name="distribute" type="boolean" checked="false" label="Divide each observation's expression among its KOs"
+        help="This changes count allocation, unlike the colour ceiling. By default each mapped KO receives the full observation value."/>
+    </section>
+  </inputs>
+  <outputs>
+    <data name="gallery" format="html" label="${tool.name}: pathway gallery"/>
+    <collection name="potential_maps" type="list" label="${tool.name}: taxonomy maps">
+      <discover_datasets pattern="(?P&lt;designation&gt;map[0-9]{5})\.png" directory="galaxy_maps/potential" ext="png"/>
+    </collection>
+    <collection name="expression_maps" type="list" label="${tool.name}: expression maps">
+      <discover_datasets pattern="(?P&lt;designation&gt;map[0-9]{5})\.png" directory="galaxy_maps/expression" ext="png"/>
+    </collection>
+    <collection name="potential_tables" type="list" label="${tool.name}: taxa per box">
+      <discover_datasets pattern="(?P&lt;designation&gt;map[0-9]{5})\.tsv" directory="galaxy_tables/potential" ext="tabular"/>
+    </collection>
+    <collection name="expression_tables" type="list" label="${tool.name}: expression per box">
+      <discover_datasets pattern="(?P&lt;designation&gt;map[0-9]{5})\.tsv" directory="galaxy_tables/expression" ext="tabular"/>
+    </collection>
+    <data name="annotation_table" format="tabular" from_work_dir="results/KEGGCharter_results.tsv" label="${tool.name}: expanded annotations"/>
+    <data name="charting_data" format="tabular" from_work_dir="results/data_for_charting.tsv" label="${tool.name}: data used for charting"/>
+    <data name="manifest" format="json" label="${tool.name}: run metadata"/>
+    <data name="run_log" format="txt" label="${tool.name}: execution log"/>
+  </outputs>
+  <!-- These are explicitly live integration tests; KEGG must be reachable. -->
+  <tests>
+    <test expect_num_outputs="9">
+      <param name="input" value="motor.tsv" ftype="tabular"/>
+      <section name="annotations"><param name="kegg" value="1"/></section>
+      <conditional name="quantification">
+        <param name="mode" value="measured"/>
+        <param name="columns" value="2,3,4,5"/>
+      </conditional>
+      <conditional name="taxonomy"><param name="mode" value="single"/><param name="label" value="Test community"/></conditional>
+      <param name="maps" value="04814"/>
+      <section name="display"><param name="colormap" value="white_red"/><param name="vmax" value="10000"/></section>
+      <output name="gallery"><assert_contents><has_text text="KEGGCharter pathway gallery"/><has_text text="04814"/></assert_contents></output>
+      <output_collection name="potential_maps" type="list" count="1"><element name="map04814" ftype="png"/></output_collection>
+      <output_collection name="expression_maps" type="list" count="1"><element name="map04814" ftype="png"/></output_collection>
+      <output_collection name="expression_tables" type="list" count="1">
+        <element name="map04814"><assert_contents><has_text text="Control_1"/></assert_contents></element>
+      </output_collection>
+    </test>
+    <test expect_num_outputs="9">
+      <param name="input" value="multi_taxonomy.tsv" ftype="tabular"/>
+      <section name="annotations"><param name="kegg" value="1"/></section>
+      <conditional name="quantification"><param name="mode" value="measured"/><param name="columns" value="3,4,5,6"/></conditional>
+      <conditional name="taxonomy">
+        <param name="mode" value="column"/><param name="column" value="2"/><param name="number" value="2"/>
+      </conditional>
+      <param name="maps" value="04814"/>
+      <output_collection name="potential_tables" type="list" count="1">
+        <element name="map04814"><assert_contents>
+          <has_text text="Homo sapiens"/><has_text text="Mus musculus"/><has_text text="Other taxa"/>
+        </assert_contents></element>
+      </output_collection>
+      <output_collection name="potential_maps" type="list" count="1"><element name="map04814" ftype="png"/></output_collection>
+    </test>
+    <test expect_failure="true">
+      <param name="input" value="motor.tsv" ftype="tabular"/>
+      <conditional name="quantification"><param name="mode" value="mock"/></conditional>
+      <assert_stderr><has_text text="Select at least one annotation column"/></assert_stderr>
+    </test>
+  </tests>
+  <help><![CDATA[
+    KEGGCharter maps taxonomy and gene expression onto KEGG pathways.
+
+    **Input**
+
+    Use a tab-separated table with one header row. Select at least one KEGG gene,
+    KO, EC or COG column. Multiple identifiers within a cell are comma-separated.
+    Expression columns must contain nonnegative numbers, not signed fold changes.
+    This tool displays supplied expression; it does not calculate differential
+    expression statistics or normalize sequencing depth.
+
+    **Taxonomy and expression**
+
+    Taxonomy-map tiles indicate presence, not relative abundance. Taxa are ranked
+    by expression summed over the selected samples for each pathway. Unrepresented
+    functions are not evidence of biological absence. Expression-map tiles correspond 
+    to samples and pool contributions across (all) taxa. A colour ceiling changes colours only.
+
+    **Outputs**
+
+    Open the HTML gallery with the history eye icon, or open individual PNGs in
+    the taxonomy/expression collections. TSV collections contain the underlying
+    box values. Collection element names use stable map numbers. The annotated
+    input, charting data, execution log and JSON run metadata are also returned.
+
+    **Network and reproducibility**
+
+    KEGG API access is required on the execution node. Identifiers and organism queries
+    are sent to KEGG/GenomeNet; the wrapper does not upload the input expression
+    table. KEGG responses can change, so live reruns are not frozen snapshots.
+    Resources are written to each job directory, never to the shared Conda package.
+    The installed COG mapping is required when COG input is selected. An administrator
+    must confirm that the deployment meets KEGG's access and data-use terms.
+
+    There is no resume option or shared writable resource cache in this first wrapper.
+    An HTML sanitizer may remove styling; PNG collection outputs remain independently
+    viewable. No custom visualisation plugin or JavaScript is required.
+  ]]></help>
+  <citations>
+    <citation type="bibtex">@article{sequeira2022upimapi,
+      title={UPIMAPI, reCOGnizer and KEGGCharter: Bioinformatics tools for functional annotation and visualization of (meta)-omics datasets},
+      author={Sequeira, Jo{\~a}o C and Rocha, Miguel and Alves, M Madalena and Salvador, Andreia F},
+      year={2022}
+    }</citation>
+  </citations>
+</tool>

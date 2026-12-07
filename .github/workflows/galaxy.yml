@@ -1,0 +1,57 @@
+name: Galaxy wrapper
+on:
+  push:
+    paths: ['galaxy/**', '.github/workflows/galaxy.yml']
+  pull_request:
+    paths: ['galaxy/**', '.github/workflows/galaxy.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: galaxy-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: galaxy
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install validation tools
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install planemo pillow
+      - name: Offline tests and lint
+        run: |
+          .venv/bin/python -m unittest discover -s tests -v
+          .venv/bin/planemo lint keggcharter.xml
+          .venv/bin/planemo shed_lint .
+  live:
+    # External-service integration is explicit, rather than blocking every PR.
+    if: github.event_name == 'workflow_dispatch'
+    needs: offline
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: galaxy
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Planemo
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install planemo
+      - name: Live Galaxy test
+        run: >-
+          .venv/bin/planemo test --conda_auto_init --conda_auto_install
+          --conda_channels conda-forge,bioconda
+          --test_output test-report.html keggcharter.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: galaxy-test-report
+          path: |
+            galaxy/test-report.html
+            galaxy/test-report.json
+            galaxy/tool_test_output.*

@@ -1,0 +1,4 @@
+KEGG_IDs	Taxonomy	Control_1	Control_2	Treatment_1	Treatment_2
+hsa:1639	Homo sapiens	1200	1210	2400	2410
+mmu:13191	Mus musculus	500	510	1000	1010
+rno:29167	Rattus norvegicus	100	110	200	210
