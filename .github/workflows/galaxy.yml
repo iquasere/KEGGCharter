@@ -28,8 +28,6 @@ jobs:
           .venv/bin/planemo lint keggcharter.xml
           .venv/bin/planemo shed_lint .
   live:
-    # External-service integration is explicit, rather than blocking every PR.
-    if: github.event_name == 'workflow_dispatch'
     needs: offline
     runs-on: ubuntu-latest
     timeout-minutes: 45
