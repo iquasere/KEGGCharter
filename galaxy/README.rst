@@ -1,5 +1,5 @@
 KEGGCharter for Galaxy
-=====================
+========================
 
 KEGGCharter displays genomic potential and expression measurements on KEGG
 pathway maps. Use it to explore which taxa contribute to pathway functions

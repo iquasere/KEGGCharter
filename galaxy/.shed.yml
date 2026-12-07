@@ -2,12 +2,13 @@ name: keggcharter
 owner: iquasere
 description: A tool for representing taxonomy and expression into KEGG pathways
 long_description: >-
-  KEGGCharter is a user-friendly implementation of KEGG API and Pathway functionalities. It allows for:
-  - Conversion of KEGG IDs, EC numbers and COG IDs to KEGG Orthologs (KO) and of KO to EC numbers
-  - Representation of the metabolic potential of the main taxa in KEGG metabolic maps (each distinguished by its own colour)
-  - Representation of differential expression between samples in KEGG metabolic maps (the collective sum of each function will be represented)
+    KEGGCharter represents taxonomy and expression on KEGG pathways.
+
+    - Converts KEGG IDs, EC numbers and COG IDs to KOs.
+    - Displays the metabolic potential of taxa on pathway maps.
+    - Compares supplied expression measurements across samples.
 homepage_url: https://github.com/iquasere/KEGGCharter
-remote_repository_url: https://github.com/iquasere/KEGGCharter
+remote_repository_url: https://github.com/iquasere/KEGGCharter/tree/master/galaxy
 type: unrestricted
 categories:
   - Metagenomics
