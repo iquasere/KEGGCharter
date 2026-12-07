@@ -1,9 +1,9 @@
 name: Galaxy wrapper
 on:
   push:
-    paths: ['galaxy/**', '.github/workflows/galaxy.yml']
+    paths: ['galaxy/keggcharter/**', '.github/workflows/galaxy.yml']
   pull_request:
-    paths: ['galaxy/**', '.github/workflows/galaxy.yml']
+    paths: ['galaxy/keggcharter/**', '.github/workflows/galaxy.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: galaxy
+        working-directory: galaxy/keggcharter
     steps:
       - uses: actions/checkout@v6
       - name: Install validation tools
@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 45
     defaults:
       run:
-        working-directory: galaxy
+        working-directory: galaxy/keggcharter
     steps:
       - uses: actions/checkout@v6
       - name: Install Planemo
@@ -52,6 +52,6 @@ jobs:
         with:
           name: galaxy-test-report
           path: |
-            galaxy/test-report.html
-            galaxy/test-report.json
-            galaxy/tool_test_output.*
+            galaxy/keggcharter/test-report.html
+            galaxy/keggcharter/test-report.json
+            galaxy/keggcharter/tool_test_output.*
