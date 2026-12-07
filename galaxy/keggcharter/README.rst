@@ -1,12 +1,10 @@
-KEGGCharter for Galaxy
-========================
+**KEGGCharter in Galaxy**
 
 KEGGCharter displays genomic potential and expression measurements on KEGG
 pathway maps. Use it to explore which taxa contribute to pathway functions
 and compare their expression across samples.
 
-Inputs
-------
+**Inputs**
 
 Upload a tab-separated table (TSV) with a header row, then select:
 
@@ -23,8 +21,7 @@ Upload a tab-separated table (TSV) with a header row, then select:
 Convert Excel files to TSV before uploading. KEGG resources are retrieved
 online, so generating maps may take time.
 
-Outputs
--------
+**Outputs**
 
 * **Pathway gallery:** view the generated maps together in Galaxy.
 * **Taxonomy maps (PNG):** colours identify taxa associated with each
@@ -44,8 +41,7 @@ An optional colour-scale ceiling makes all values above a chosen threshold
 use the highest colour, helping reveal lower-expression functions. This
 changes the colours only; exported expression totals remain unchanged.
 
-More information
-----------------
+**More information**
 
 See the `KEGGCharter documentation
 <https://github.com/iquasere/KEGGCharter>`_ for examples and background.

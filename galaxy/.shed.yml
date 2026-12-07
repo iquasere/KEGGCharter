@@ -2,11 +2,7 @@ name: keggcharter
 owner: iquasere
 description: A tool for representing taxonomy and expression into KEGG pathways
 long_description: >-
-    KEGGCharter represents taxonomy and expression on KEGG pathways.
-
-    - Converts KEGG IDs, EC numbers and COG IDs to KOs.
-    - Displays the metabolic potential of taxa on pathway maps.
-    - Compares supplied expression measurements across samples.
+    KEGGCharter converts functional IDs to KOs, and represents taxonomy and expression levels on KEGG pathways.
 homepage_url: https://github.com/iquasere/KEGGCharter
 remote_repository_url: https://github.com/iquasere/KEGGCharter
 type: unrestricted
